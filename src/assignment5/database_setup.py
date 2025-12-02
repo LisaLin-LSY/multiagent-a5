@@ -1,0 +1,1 @@
+%run database_setup.py

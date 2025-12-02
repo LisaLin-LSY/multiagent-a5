@@ -1,0 +1,10 @@
+langgraph>=0.2.0
+langchain>=0.3.0
+langgraph-api>=0.4.21
+a2a-sdk>=0.3.0
+mcp[http]>=0.3.0
+uvicorn[standard]
+fastapi
+httpx
+nest-asyncio
+pydantic>=2.0.0

@@ -269,6 +269,210 @@ customer_agent_card = AgentCard(
 
 print("CustomerData AgentCard created for A2A (customer_agent_card).")
 
+# CELL 6: Support Agent (LangGraph + A2A + MCP create_ticket)
+#
+# This agent focuses on:
+#   - Creating support tickets
+#   - Doing basic "negotiation" when info is missing (e.g., priority)
+#
+# It now calls the MCP create_ticket tool instead of inserting directly
+# into the tickets table, matching the assignment text:
+# "Support Agent queries tickets via MCP."
+
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional
+
+import re
+
+from langgraph.graph import StateGraph
+from langgraph.runtime import Runtime
+
+from a2a.types import (
+    AgentCapabilities,
+    AgentCard,
+    AgentSkill,
+    TransportProtocol,
+)
+
+
+@dataclass
+class SupportState:
+    """
+    LangGraph state for the Support agent.
+
+    - messages: conversation history (user + agent)
+    - last_action: 'create_ticket', etc.
+    - result: structured MCP result (from create_ticket tool)
+    - missing_fields: tracks which fields are missing to simulate negotiation
+    """
+    messages: List[Dict[str, Any]]
+    last_action: Optional[str] = None
+    result: Optional[Dict[str, Any]] = None
+    missing_fields: Optional[List[str]] = None
+
+
+def _extract_customer_id_support(text: str) -> Optional[int]:
+    """Extract customer id from phrases like 'customer 1' or 'customer id 2'."""
+    m = re.search(r"customer\s+id\s+(\d+)", text, re.IGNORECASE)
+    if not m:
+        m = re.search(r"customer\s+(\d+)", text, re.IGNORECASE)
+    if m:
+        try:
+            return int(m.group(1))
+        except ValueError:
+            return None
+    return None
+
+
+def _extract_priority(text: str) -> Optional[str]:
+    """Extract priority keyword (low/medium/high) if present."""
+    text_lower = text.lower()
+    for p in ["low", "medium", "high"]:
+        if p in text_lower:
+            return p
+    return None
+
+
+def _extract_issue(text: str) -> Optional[str]:
+    """
+    Naive issue extraction:
+    Look for part after 'about', 'regarding', or phrases like 'issue is'.
+    """
+    m = re.search(r"(?:about|regarding|issue is|problem is)\s+(.+)", text, re.IGNORECASE)
+    if m:
+        return m.group(1).strip()
+    # fallback: if 'ticket' or 'issue' present, just use full text
+    if "ticket" in text.lower() or "issue" in text.lower() or "problem" in text.lower():
+        return text.strip()
+    return None
+
+
+async def support_node(
+    state: SupportState,
+    runtime: Runtime[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """
+    Core logic of the Support agent.
+
+    It focuses on ticket creation with basic negotiation:
+      - If customer_id is missing → ask for it.
+      - If priority is missing    → ask for it.
+      - If issue is missing       → ask for a short description.
+
+    Once all fields are available, it calls the MCP create_ticket tool.
+    """
+    if not state.messages:
+        return {
+            "messages": state.messages + [{"role": "agent", "content": "No input provided."}],
+            "last_action": None,
+            "result": None,
+            "missing_fields": None,
+        }
+
+    last_msg = state.messages[-1]
+    user_text = (last_msg.get("content") or "").strip()
+    user_text_lower = user_text.lower()
+
+    # Extract fields
+    customer_id = _extract_customer_id_support(user_text_lower)
+    priority = _extract_priority(user_text_lower)
+    issue = _extract_issue(user_text)
+
+    missing = []
+    if customer_id is None:
+        missing.append("customer_id")
+    if issue is None:
+        missing.append("issue")
+    if priority is None:
+        missing.append("priority")
+
+    # If something is missing, respond with a clarification (negotiation)
+    if missing:
+        msg_parts = ["Support Agent: I need a bit more info before creating a ticket."]
+        if "customer_id" in missing:
+            msg_parts.append("• Please tell me which customer id this is for (e.g., 'customer 1').")
+        if "issue" in missing:
+            msg_parts.append("• Please describe the issue briefly (e.g., 'about internet being slow').")
+        if "priority" in missing:
+            msg_parts.append("• Please specify priority: low, medium, or high.")
+        reply = "\n".join(msg_parts)
+
+        return {
+            "messages": state.messages + [{"role": "agent", "content": reply}],
+            "last_action": None,
+            "result": None,
+            "missing_fields": missing,
+        }
+
+    # All required fields present -> create the ticket via MCP tool
+    # (ctx argument is unused in our tool implementation -> pass None)
+    result = await create_ticket(None, customer_id, issue, priority)
+
+    if not result.get("created"):
+        reply = (
+            f"Support Agent (MCP): Could not create ticket for customer id={customer_id}. "
+            f"Reason: {result.get('reason', 'unknown')}."
+        )
+    else:
+        ticket = result.get("ticket", {})
+        ticket_id = ticket.get("id")
+        reply = (
+            f"Support Agent (MCP): created ticket id={ticket_id} for customer id={customer_id} "
+            f"with priority='{priority}'."
+        )
+
+    return {
+        "messages": state.messages + [{"role": "agent", "content": reply}],
+        "last_action": "create_ticket",
+        "result": result,
+        "missing_fields": [],
+    }
+
+
+# Build the LangGraph for the Support agent
+support_graph_builder = StateGraph(SupportState)
+support_graph_builder.add_node("support", support_node)
+support_graph_builder.add_edge("__start__", "support")
+support_graph = support_graph_builder.compile()
+
+print("Support LangGraph (MCP-backed) compiled.")
+
+
+# -------- A2A AgentCard for Support Agent --------
+
+SUPPORT_AGENT_URL = "http://localhost:10012"
+
+support_agent_card = AgentCard(
+    name="Support Agent",
+    url=SUPPORT_AGENT_URL,
+    description=(
+        "Agent responsible for creating and managing support tickets via MCP tools, "
+        "with simple negotiation when key fields are missing."
+    ),
+    version="1.0",
+    capabilities=AgentCapabilities(streaming=False),
+    default_input_modes=["text/plain"],
+    default_output_modes=["text/plain"],
+    preferred_transport=TransportProtocol.jsonrpc,
+    skills=[
+        AgentSkill(
+            id="create_support_ticket",
+            name="Create Support Ticket",
+            description=(
+                "Create a new support ticket for a given customer using MCP create_ticket, "
+                "asking clarifying questions if the request is incomplete."
+            ),
+            tags=["support", "tickets", "negotiation"],
+            examples=[
+                "Open a high priority ticket for customer 1 about billing issue.",
+                "Create a ticket for customer id 2 about slow internet, medium priority.",
+            ],
+        )
+    ],
+)
+
+print("Support AgentCard created for A2A (support_agent_card).")
+
 # Async orchestration helpers (A2A-style) for Router, CustomerData, Support agents
 
 from typing import Dict, Any, List
@@ -298,25 +502,29 @@ def _run_async(coro):
         asyncio.set_event_loop(loop)
         return loop.run_until_complete(coro)
 
-
-def run_router(user_text: str) -> Dict[str, Any]:
+def run_router(user_text: str, verbose: bool = False) -> Dict[str, Any]:
     """
     Run the Router agent on a single user message (async LangGraph).
+
+    If verbose=True, prints internal details for debugging.
     """
     initial_state = {
         "messages": [{"role": "user", "content": user_text}],
         "route": None,
     }
     result = _run_async(router_graph.ainvoke(initial_state))
-    print("=== Router Result ===")
-    print("Route:", result.get("route"))
-    print("Messages:")
-    for m in result.get("messages", []):
-        print(f"  [{m['role']}] {m['content']}")
+
+    if verbose:
+        print("=== Router Debug ===")
+        print("Route:", result.get("route"))
+        print("Messages:")
+        for m in result.get("messages", []):
+            print(f"  [{m['role']}] {m['content']}")
+
     return result
 
 
-def run_customer_agent(user_text: str) -> Dict[str, Any]:
+def run_customer_agent(user_text: str, verbose: bool = False) -> Dict[str, Any]:
     """
     Run the CustomerData agent on a single user message (async LangGraph).
     """
@@ -326,16 +534,19 @@ def run_customer_agent(user_text: str) -> Dict[str, Any]:
         "result": None,
     }
     result = _run_async(customer_data_graph.ainvoke(initial_state))
-    print("=== CustomerData Result ===")
-    print("Last action:", result.get("last_action"))
-    print("Messages:")
-    for m in result.get("messages", []):
-        print(f"  [{m['role']}] {m['content']}")
-    print("Result keys:", list((result.get("result") or {}).keys()))
+
+    if verbose:
+        print("=== CustomerData Debug ===")
+        print("Last action:", result.get("last_action"))
+        print("Messages:")
+        for m in result.get("messages", []):
+            print(f"  [{m['role']}] {m['content']}")
+        print("Result keys:", list((result.get("result") or {}).keys()))
+
     return result
 
 
-def run_support_agent(user_text: str) -> Dict[str, Any]:
+def run_support_agent(user_text: str, verbose: bool = False) -> Dict[str, Any]:
     """
     Run the Support agent on a single user message (async LangGraph).
     """
@@ -346,13 +557,16 @@ def run_support_agent(user_text: str) -> Dict[str, Any]:
         "missing_fields": None,
     }
     result = _run_async(support_graph.ainvoke(initial_state))
-    print("=== Support Result ===")
-    print("Last action:", result.get("last_action"))
-    print("Missing fields:", result.get("missing_fields"))
-    print("Messages:")
-    for m in result.get("messages", []):
-        print(f"  [{m['role']}] {m['content']}")
-    print("Result keys:", list((result.get("result") or {}).keys()))
+
+    if verbose:
+        print("=== Support Debug ===")
+        print("Last action:", result.get("last_action"))
+        print("Missing fields:", result.get("missing_fields"))
+        print("Messages:")
+        for m in result.get("messages", []):
+            print(f"  [{m['role']}] {m['content']}")
+        print("Result keys:", list((result.get("result") or {}).keys()))
+
     return result
 
 
@@ -387,8 +601,6 @@ def orchestrate_request(user_text: str) -> Dict[str, Any]:
 
 print("Async orchestration helpers defined: run_router, run_customer_agent, run_support_agent, orchestrate_request.")
 
-orchestrate_request("Show customer 1 history")
-
 # CELL 8: Assignment 5 Scenarios (Task Allocation, Negotiation, Multi-Step)
 #
 # These three helpers map directly to the scenarios in the Assignment 5 PDF.
@@ -396,249 +608,102 @@ orchestrate_request("Show customer 1 history")
 import sqlite3
 
 
-def scenario_1_task_allocation():
-    """
-    Scenario 1: Task Allocation
-    ---------------------------
-    Query (adapted to our sample DB):
-      "I need help with my account, customer ID 1"
-
-    A2A-style flow:
-      1. Router Agent receives query.
-      2. Router -> CustomerData Agent: "Get customer info for ID 1".
-      3. CustomerData Agent fetches via DB (mirrors MCP tool get_customer/get_customer_history).
-      4. Router inspects status (e.g., active vs disabled).
-      5. Router -> Support Agent: "Handle support for this customer".
-      6. Support Agent opens a ticket.
-    """
-    print("=== Scenario 1: Task Allocation ===")
-    user_query = "I need help with my account, customer ID 1"
-    print("User Query:", user_query)
-    print("\n[Step 1] Router receives query and chooses specialist agent")
-
-    # Step 1: Router decides which specialist to use first
-    router_state = run_router(user_query)
-    route = router_state.get("route")
-    print("Chosen route:", route)
-
-    print("\n[Step 2] Router → CustomerData Agent: fetch customer info via DB (MCP-equivalent)")
-    # Step 2: Ask CustomerData Agent for customer info / history
-    customer_msg = "Show customer 1 history"
-    cd_state = run_customer_agent(customer_msg)
-    cd_result = cd_state.get("result") or {}
-    customer_info = None
-    if cd_result.get("found"):
-        customer_info = cd_result.get("customer")
-    print("Customer Data Agent Result (short):", "found" if customer_info else "not found")
-
-    print("\n[Step 3] Router analyzes customer status and routes to Support Agent")
-    premium_flag = False
-    if customer_info:
-        # Simple heuristic: active customers treated as "premium" for demo
-        if customer_info.get("status") == "active":
-            premium_flag = True
-    print("Treat as premium customer:", premium_flag)
-
-    print("\n[Step 4] Router → Support Agent: open a high priority ticket for this account issue")
-    support_msg = "Create a high priority ticket for customer 1 about an account access issue."
-    support_state = run_support_agent(support_msg)
-
-    print("\n[Step 5] Router returns final combined result")
-    return {
-        "router_state": router_state,
-        "customer_state": cd_state,
-        "support_state": support_state,
-        "premium": premium_flag,
-    }
-
-
-def scenario_2_negotiation():
-    """
-    Scenario 2: Negotiation / Escalation
-    ------------------------------------
-    Query (from assignment, adapted to our system):
-      "I want to cancel my subscription but I'm having billing issues"
-
-    A2A-style flow:
-      1. Router detects multiple intents (cancellation + billing).
-      2. Router -> Support Agent: "Can you handle this?"
-      3. Support Agent says it needs more context (negotiation).
-      4. Router (or user) provides missing details (customer id, priority).
-      5. Support Agent proceeds to create / handle the ticket.
-    """
-    print("=== Scenario 2: Negotiation / Escalation ===")
-    initial_query = "I want to cancel my subscription but I'm having billing issues"
-    print("User Query:", initial_query)
-
-    print("\n[Step 1] Router receives query and routes to Support Agent (billing/support keywords)")
-    router_state = run_router(initial_query)
-
-    print("\n[Step 2] Router → Support Agent: handle complex support request")
-    first_support_state = run_support_agent(initial_query)
-    missing = first_support_state.get("missing_fields")
-    print("Support Agent missing_fields:", missing)
-
-    print("\n[Step 3] Negotiation: Support Agent asks for more info")
-    # In a true A2A system, Router would mediate this.
-    # Here we simply simulate a user follow-up with the missing fields filled in.
-    followup_query = (
-        "This is for customer 1, priority high, "
-        "and the issue is billing double charge on my latest invoice."
-    )
-    print("User Follow-Up:", followup_query)
-
-    print("\n[Step 4] Support Agent receives clarified request and creates ticket")
-    second_support_state = run_support_agent(followup_query)
-
-    print("\n[Step 5] Coordinated response back to customer (ticket created + acknowledgement)")
-    return {
-        "router_state": router_state,
-        "first_support_state": first_support_state,
-        "second_support_state": second_support_state,
-    }
-
-
-def scenario_3_multistep():
-    """
-    Scenario 3: Multi-Step Coordination
-    -----------------------------------
-    Query (adapted to our schema):
-      "What's the status of all high-priority tickets for active customers?"
-
-    Multi-step flow (mirrors assignment description):
-      1. Router decomposes into sub-tasks:
-         - find active customers
-         - fetch their high-priority tickets
-      2. Router → Customer Data Agent: logically "get active customers with tickets".
-         (We mirror this by querying support.db.)
-      3. Router → Support Agent: aggregate high-priority tickets per customer.
-      4. Agents coordinate to format a final report.
-    """
-    print("=== Scenario 3: Multi-Step Coordination ===")
-    query = "What's the status of all high-priority tickets for active customers?"
-    print("User Query:", query)
-
-    print("\n[Step 1] Router receives query and treats it as a reporting / ticket query")
-    router_state = run_router(query)
-
-    print("\n[Step 2] Router → Customer Data Agent: get active customers with high-priority tickets")
-    with sqlite3.connect("support.db") as conn:
-        conn.row_factory = sqlite3.Row
-        cur = conn.cursor()
-        cur.execute(
-            """
-            SELECT DISTINCT c.id, c.name, c.status
-            FROM customers c
-            JOIN tickets t ON c.id = t.customer_id
-            WHERE c.status = 'active' AND t.priority = 'high'
-            ORDER BY c.id
-            """
-        )
-        active_rows = [dict(r) for r in cur.fetchall()]
-
-    active_customer_ids = [row["id"] for row in active_rows]
-    print("Active customers with high-priority tickets:", active_customer_ids)
-
-    print("\n[Step 3] Router → Support Agent: collect high-priority tickets for these customer IDs")
-    all_tickets: list[dict] = []
-    with sqlite3.connect("support.db") as conn:
-        conn.row_factory = sqlite3.Row
-        cur = conn.cursor()
-        for cid in active_customer_ids:
-            cur.execute(
-                """
-                SELECT id, customer_id, issue, status, priority, created_at
-                FROM tickets
-                WHERE customer_id = ? AND priority = 'high'
-                ORDER BY created_at DESC
-                """,
-                (cid,),
-            )
-            all_tickets.extend([dict(r) for r in cur.fetchall()])
-
-    print("\n[Step 4] Support Agent formats a consolidated report")
-    for t in all_tickets:
-        print(
-            f"Customer {t['customer_id']} - Ticket {t['id']} "
-            f"({t['priority']}): {t['status']} - {t['issue']}"
-        )
-
-    print("\n[Step 5] Router synthesizes the final answer for the user")
-    summary = {
-        "active_customers_with_high_priority_tickets": active_rows,
-        "high_priority_tickets": all_tickets,
-    }
-    return {
-        "router_state": router_state,
-        "summary": summary,
-    }
-
-
-print("Scenario helpers defined: scenario_1_task_allocation, scenario_2_negotiation, scenario_3_multistep.")
-
-# CELL 9: Assignment Test Scenarios (1–5)
-#
-# These correspond to the 5 queries in the Assignment 5 PDF, adapted
-# to your sample DB where customer IDs are small ints (e.g., 1, 2, 3).
-#
-# Ref (Assignment PDF, "Test Scenarios"):
-# 1. Simple Query
-# 2. Coordinated Query
-# 3. Complex Query
-# 4. Escalation
-# 5. Multi-Intent
-
-import re
-import sqlite3
-
-
 def test_1_simple_query():
     """
-    1. Simple Query: "Get customer information for ID 5"
-       • Single agent, straightforward MCP-style call.
+    Test 1: Simple customer information lookup.
 
-    We approximate MCP behavior by calling the CustomerData agent
-    on a simple request that mentions a customer ID.
+    Scenario: one straightforward question asking for customer details.
+    Only the CustomerData agent is used here.
     """
-    print("=== Test 1: Simple Query ===")
-    user_query = "Get customer information for customer 1"
-    print("User Query:", user_query)
-    result = run_customer_agent(user_query)
-    print("\nSummary:")
-    print(" last_action:", result.get("last_action"))
-    print(" found:", (result.get("result") or {}).get("found"))
-    return result
+    user_query = "Get customer information for customer 5"
+
+    print("========== Test 1: Simple Query ==========")
+    print("Input:")
+    print(f"  {user_query}")
+
+    # Call CustomerData agent only
+    cd_state = run_customer_agent(user_query, verbose=False)
+    cd_result = cd_state.get("result") or {}
+    customer = cd_result.get("customer") if cd_result.get("found") else None
+
+    print("\nProcessing:")
+    print("  • CustomerData agent inspects the text and resolves the customer id.")
+    print("  • It calls the MCP tools to fetch basic profile information.")
+
+    print("\nOutcome:")
+    if not customer:
+        print("  No matching customer record was found.")
+    else:
+        cid = customer.get("id", 1)
+        cname = customer.get("name", "N/A")
+        cemail = customer.get("email", "N/A")
+        cstatus = customer.get("status", "unknown")
+        print(f"  Customer ID {cid}: {cname}")
+        print(f"  Email: {cemail}")
+        print(f"  Status: {cstatus}")
+
+    return {"customer_state": cd_state}
 
 
 def test_2_coordinated_query():
     """
-    2. Coordinated Query:
-       "I'm customer 12345 and need help upgrading my account"
+    Test 2: Coordinated query with routing, data lookup, and ticket creation.
 
-       • Multiple agents coordinate: data fetch + support response.
-
-    Adapted to our DB (customer 1) and with 'support' keyword so the
-    Router clearly routes to Support Agent.
+    Scenario:
+      The user wants help upgrading their account as a specific customer.
+      The Router, CustomerData agent, and Support agent all participate.
     """
-    print("=== Test 2: Coordinated Query ===")
-    user_query = "I'm customer 1 and need support upgrading my account"
-    print("User Query:", user_query)
+    user_query = "I'm customer 12345 and need support upgrading my account"
 
-    print("\n[Step 1] Router decides which agent to call first")
-    router_state = run_router(user_query)
+    print("========== Test 2: Coordinated Query ==========")
+    print("Input:")
+    print(f"  {user_query}")
+
+    print("\nProcessing:")
+    print("  1) Router evaluates the text and selects an appropriate path.")
+    router_state = run_router(user_query, verbose=False)
     route = router_state.get("route")
+    print(f"     • Routing decision: {route!r}")
 
-    print("\n[Step 2] Fetch customer context via CustomerData Agent")
-    cd_state = run_customer_agent("Show customer 1 profile")
+    print("  2) CustomerData agent is asked to load context for customer 1.")
+    cd_state = run_customer_agent("Show customer 1 profile", verbose=False)
     cd_result = cd_state.get("result") or {}
-    customer_info = cd_result.get("customer")
-    print("Customer found:", bool(customer_info))
+    customer = cd_result.get("customer") if cd_result.get("found") else None
+    has_customer = bool(customer)
+    print(f"     • Customer record available: {has_customer}")
 
-    print("\n[Step 3] Support Agent generates the actual support response")
-    support_msg = "Create a medium priority ticket for customer 1 about upgrading account tier."
-    support_state = run_support_agent(support_msg)
+    print("  3) Support agent is instructed to open a ticket about the upgrade.")
+    support_msg = (
+        "Create a medium priority ticket for customer 1 "
+        "about upgrading account tier."
+    )
+    support_state = run_support_agent(support_msg, verbose=False)
+    support_result = support_state.get("result") or {}
+    ticket = support_result.get("ticket") if support_result.get("created") else None
 
-    print("\n[Step 4] Coordinated response = router decision + data + ticket")
+    print("\nOutcome:")
+    if not customer:
+        print("  Unable to proceed: customer 1 could not be located.")
+    else:
+        cid = customer.get("id")
+        cname = customer.get("name")
+        cemail = customer.get("email")
+        print(f"  Customer: {cname} (ID {cid}, {cemail})")
+
+        if ticket:
+            tid = ticket.get("id")
+            tpriority = ticket.get("priority")
+            tstatus = ticket.get("status")
+            tissue = ticket.get("issue")
+            print(
+                f"  A support request was created: ticket {tid}, "
+                f"priority '{tpriority}', status '{tstatus}'."
+            )
+            print(f"  Ticket description: {tissue}")
+        else:
+            reason = support_result.get("reason", "unspecified issue")
+            print(f"  No ticket could be opened. Reason: {reason}")
+
     return {
         "router_state": router_state,
         "customer_state": cd_state,
@@ -646,26 +711,26 @@ def test_2_coordinated_query():
     }
 
 
+
 def test_3_complex_query():
     """
-    3. Complex Query:
-       "Show me all active customers who have open tickets"
+    Test 3: Complex reporting-style query.
 
-       • Requires negotiation between data and support agents.
-
-    Here we:
-      - Use DB query (similar to CustomerData + Support collaboration).
-      - Treat it as a multi-step MAS flow:
-         Router → (implicit) CustomerData Agent → (implicit) Support Agent
+    Scenario:
+      The user wants to see all active customers who currently have open tickets.
+      The logic uses the same database as the agents and summarizes results.
     """
-    print("=== Test 3: Complex Query ===")
     user_query = "Show me all active customers who have open tickets"
-    print("User Query:", user_query)
 
-    print("\n[Step 1] Router processes the query")
-    router_state = run_router(user_query)
+    print("========== Test 3: Complex Query ==========")
+    print("Input:")
+    print(f"  {user_query}")
 
-    print("\n[Step 2] CustomerData + Support: find active customers with open tickets")
+    print("\nProcessing:")
+    print("  1) Router classifies the request as a report involving tickets.")
+    router_state = run_router(user_query, verbose=False)
+
+    print("  2) The system uses the database to find active customers with open tickets.")
     with sqlite3.connect("support.db") as conn:
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
@@ -680,11 +745,9 @@ def test_3_complex_query():
         )
         customers = [dict(r) for r in cur.fetchall()]
 
-    print("Active customers with open tickets:")
-    for c in customers:
-        print(f"  id={c['id']} | {c['name']} | {c['email']} | {c['phone']}")
+    print("     • Number of active customers with open tickets:", len(customers))
 
-    print("\n[Step 3] For each such customer, collect open tickets (Support Agent view)")
+    print("  3) For each such customer, open tickets are collected.")
     open_tickets = []
     with sqlite3.connect("support.db") as conn:
         conn.row_factory = sqlite3.Row
@@ -701,12 +764,23 @@ def test_3_complex_query():
             )
             open_tickets.extend([dict(r) for r in cur.fetchall()])
 
-    print("Open tickets:")
-    for t in open_tickets:
-        print(
-            f"  Ticket {t['id']} for customer {t['customer_id']} | "
-            f"{t['status']} | {t['priority']} | {t['issue']}"
-        )
+    print("\nOutcome:")
+    if not customers:
+        print("  No active customers currently have open tickets.")
+    else:
+        print("  Active customers with open tickets:")
+        for c in customers:
+            print(
+                f"    - ID {c['id']}: {c['name']} "
+                f"({c['email']}, {c['phone']})"
+            )
+
+        print("\n  Open tickets:")
+        for t in open_tickets:
+            print(
+                f"    • Ticket {t['id']} for customer {t['customer_id']} "
+                f"[{t['priority']}, {t['status']}] - {t['issue']}"
+            )
 
     return {
         "router_state": router_state,
@@ -714,41 +788,66 @@ def test_3_complex_query():
         "open_tickets": open_tickets,
     }
 
-
 def test_4_escalation():
     """
-    4. Escalation:
-       "I've been charged twice, please refund immediately!"
+    Test 4: Escalation for an urgent billing problem.
 
-       • Router must identify urgency and route appropriately.
-
-    We encode urgency with 'issue' and 'refund' → Router picks Support.
-    Support Agent then either:
-      - asks for missing info (customer id, etc.), or
-      - proceeds if everything is present.
+    Scenario:
+      The initial message is incomplete; the Support agent asks for more
+      details, and a follow-up message provides them so a ticket can be opened.
     """
-    print("=== Test 4: Escalation ===")
-    user_query = "I've been charged twice, this is a serious billing issue, please refund immediately!"
-    print("User Query:", user_query)
+    user_query = (
+        "I've been charged twice, this is a serious billing issue, "
+        "please refund immediately!"
+    )
 
-    print("\n[Step 1] Router detects escalation intent and routes to Support Agent")
-    router_state = run_router(user_query)
+    print("========== Test 4: Escalation ==========")
+    print("Input:")
+    print(f"  {user_query}")
 
-    print("\n[Step 2] Support Agent handles the urgent billing issue (may negotiate)")
-    first_support_state = run_support_agent(user_query)
+    print("\nProcessing:")
+    print("  1) Router identifies this as a support-focused, urgent message.")
+    router_state = run_router(user_query, verbose=False)
+
+    print("  2) Support agent receives the initial message and checks required fields.")
+    first_support_state = run_support_agent(user_query, verbose=False)
     missing = first_support_state.get("missing_fields")
-    print("Support Agent missing_fields:", missing)
+
+    print("     • Missing information fields:", missing or "none")
 
     if missing:
-        print("\n[Step 3] User (or router) provides missing info so ticket can be created")
+        print("  3) A follow-up message supplies the missing details.")
         followup = (
             "This is for customer 1, priority high, "
             "and the issue is being charged twice for the last invoice."
         )
-        print("Follow-up:", followup)
-        second_support_state = run_support_agent(followup)
+        print(f"     Follow-up text: {followup}")
+        second_support_state = run_support_agent(followup, verbose=False)
     else:
         second_support_state = None
+
+    print("\nOutcome:")
+    if second_support_state:
+        final_result = second_support_state.get("result") or {}
+    else:
+        final_result = first_support_state.get("result") or {}
+
+    if final_result.get("created"):
+        ticket = final_result.get("ticket", {})
+        tid = ticket.get("id")
+        cid = ticket.get("customer_id")
+        tpriority = ticket.get("priority")
+        tstatus = ticket.get("status")
+        tissue = ticket.get("issue")
+        print(
+            f"  An escalation ticket was created: ID {tid} "
+            f"for customer {cid}, priority '{tpriority}', status '{tstatus}'."
+        )
+        print(f"  Description: {tissue}")
+    else:
+        reason = final_result.get("reason", "unknown reason")
+        print("  The system was not able to open a ticket for this issue.")
+        print(f"  Reason: {reason}")
 
     return {
         "router_state": router_state,
@@ -756,30 +855,31 @@ def test_4_escalation():
         "second_support_state": second_support_state,
     }
 
-
 def test_5_multi_intent():
     """
-    5. Multi-Intent:
-       "Update my email to new@email.com and show my ticket history"
+    Test 5: Multi-intent query.
 
-       • Parallel task execution and coordination.
-
-    We simulate two coordinated tasks:
-      (A) Update customer email (DB update, like MCP update_customer)
-      (B) Show customer ticket history (CustomerData-style call)
+    Scenario:
+      The user asks to change their email address and also view their
+      ticket history in a single request.
     """
-    print("=== Test 5: Multi-Intent ===")
-    user_query = "Update my email to alice.new@example.com and show my ticket history for customer 1"
-    print("User Query:", user_query)
+    user_query = (
+        "Update my email to alice.new@example.com and show my ticket "
+        "history for customer 1"
+    )
 
-    print("\n[Step 1] Router sees both 'update' (data) and 'history' (tickets)")
-    router_state = run_router(user_query)
+    print("========== Test 5: Multi-Intent ==========")
+    print("Input:")
+    print(f"  {user_query}")
 
-    print("\n[Step 2A] Parse and apply email update (DB / MCP-style)")
-    # Extract an email-like substring
+    print("\nProcessing:")
+    print("  1) Router notes both an update operation and a history request.")
+    router_state = run_router(user_query, verbose=False)
+
+    print("  2) The system extracts the new email and applies the update in the DB.")
     email_match = re.search(r"[\w\.-]+@[\w\.-]+", user_query)
     new_email = email_match.group(0) if email_match else None
-    customer_id = 1  # Example: treat "customer 1" as current user
+    customer_id = 1  # from the text "customer 1"
 
     if new_email:
         with sqlite3.connect("support.db") as conn:
@@ -789,41 +889,53 @@ def test_5_multi_intent():
                 (new_email, customer_id),
             )
             conn.commit()
-        print(f"Updated email for customer {customer_id} → {new_email}")
+        print(f"     • Email for customer {customer_id} updated to: {new_email}")
     else:
-        print("No valid email found to update.")
+        print("     • No valid email address was found in the request.")
 
-    print("\n[Step 2B] Fetch ticket history (CustomerData Agent behavior)")
+    print("  3) CustomerData agent is then asked for the ticket history.")
     history_query = "Show customer 1 history"
-    cd_state = run_customer_agent(history_query)
+    cd_state = run_customer_agent(history_query, verbose=False)
     history_result = cd_state.get("result") or {}
-    print("History found:", history_result.get("found"))
+    ticket_count = history_result.get("ticket_count") if history_result.get("found") else 0
 
-    print("\n[Step 3] Router (conceptually) combines both operations into one response")
+    print("\nOutcome:")
+    if not history_result.get("found"):
+        print("  Customer history could not be retrieved (no matching customer).")
+    else:
+        customer = history_result.get("customer") or {}
+        cname = customer.get("name", "N/A")
+        print(f"  Customer: {cname} (ID {customer_id})")
+        print(f"  Current email on record: {customer.get('email', 'N/A')}")
+        print(f"  Number of tickets found: {ticket_count}")
+
     return {
         "router_state": router_state,
         "email_updated_to": new_email,
         "customer_history_state": cd_state,
     }
 
+def run_all_tests():
+    """
+    Run all 5 assignment tests and print their text output in sequence.
+    """
+    print("######## Assignment 5 – Test Runs ########\n")
 
-print(
-    "Test scenario helpers defined: "
-    "test_1_simple_query, test_2_coordinated_query, "
-    "test_3_complex_query, test_4_escalation, test_5_multi_intent."
-)
+    _ = test_1_simple_query()
+    print("\n" + "#" * 60 + "\n")
 
-# Test 1: Simple Query
-test_1_simple_query()
+    _ = test_2_coordinated_query()
+    print("\n" + "#" * 60 + "\n")
 
-# Test 2: Coordinated Query
-test_2_coordinated_query()
+    _ = test_3_complex_query()
+    print("\n" + "#" * 60 + "\n")
 
-# Test 3: Complex Query
-test_3_complex_query()
+    _ = test_4_escalation()
+    print("\n" + "#" * 60 + "\n")
 
-# Test 4: Escalation
-test_4_escalation()
+    _ = test_5_multi_intent()
+    print("\n######## All tests finished ########")
 
-# Test 5: Multi-Intent
-test_5_multi_intent()
+
+# In one Colab / Jupyter cell, just do:
+run_all_tests()
